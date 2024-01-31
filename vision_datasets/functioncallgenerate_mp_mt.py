@@ -2,39 +2,43 @@ import torch
 import json
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from multiprocessing import Process, Queue, set_start_method
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.generation import GenerationConfig
 import re
 import os
+os.environ['MASTER_ADDR'] = 'localhost'  # Use the appropriate master address
+os.environ['MASTER_PORT'] = '29500'      # Use an appropriate port number
+
+torch.distributed.is_available()
+# File to store the responses
+functions_file = "functions.json"
+features_file = "responses.json"
 
 device = torch.set_default_device("cuda")
 # Create a lock object
-model_name_or_path = (
-    "cognitivecomputations/dolphin-2.6-mistral-7b-dpo-laser"
-)
-# Load the model and tokenizer
-tokenizer = AutoTokenizer.from_pretrained(
-    model_name_or_path,
-    torch_dtype=torch.float16,
-    fast_attention2=True,
-    trust_remote_code=True,
-)
-model = AutoModelForCausalLM.from_pretrained(
-    model_name_or_path,
-    device_map=("cuda:0"),
-    torch_dtype=torch.float16,
-    trust_remote_code=True,
-    use_safetensors=True
-)
 
-# File to store the responses
-functions_file = "functions.json"
-rank = 2
-world_size = 2
+# Initialization of the model and tokenizer should be done inside the function that runs on each process to ensure they are correctly mapped to the respective device (GPU).
+def setup_model_and_tokenizer(device):
+    model_name_or_path = "cognitivecomputations/dolphin-2.6-mistral-7b-dpo-laser"
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name_or_path,
+        torch_dtype=torch.float16,
+        fast_attention2=True,
+        trust_remote_code=True,
+    )
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name_or_path,
+        torch_dtype=torch.float16,
+        trust_remote_code=True,
+        use_safetensors=True
+    )
+    model.to(device)
+    return tokenizer, model
 
-def expand_qa(features, rank, world_size):
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
-    prompt = f"""{features}"""
+
+def generate_response(tokenizer, model, features):
+    prompt = features
     system_message = """When presented with features described by a visual language model, synthesize a function call and generate its output. The function call should be structured to capture specific attributes of the image as detailed by the visual description. Start the function call with the <fn_call> tag and then provide the expected output in JSON format.
 
 [INSTRUCTION]
@@ -97,6 +101,7 @@ Synthesized Function Call and Output:
     full_response = tokenizer.decode(
         outputs[0], skip_special_tokens=True
     )
+
     # Use regex to find everything after "assistant"
     match = re.search(r"assistant\s*(.*)", full_response, re.DOTALL)
     if match:
@@ -105,7 +110,24 @@ Synthesized Function Call and Output:
         )  # Extract everything after "assistant"
     else:
         response = "No response found after 'assistant'."
+    return response
 
+
+def expand_qa(rank, features_with_ids, output_queue, world_size):
+    torch.cuda.set_device(rank)  # Set the current device to the specified GPU
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    tokenizer, model = setup_model_and_tokenizer(device)
+    print(f"Process {rank} is running on GPU {rank}")
+    for feature in features_with_ids:
+        if rank == (feature["id"] % world_size):
+            response = generate_response(tokenizer, model, feature["response"])
+            output_queue.put({"id": feature["id"], "response": response})
+    # Save the response
+    if rank == 0:
+        for _ in range(world_size):
+            output_queue.put("DONE")
+    dist.destroy_process_group
     return response
 
 
@@ -147,16 +169,50 @@ def process_responses(file_path, output_file_path):
             save_response(item)
     return data
 
-def run_inference(rank, world_size):
-    # Process the responses.json file
-    updated_data = process_responses("responses.json", "functions.json")
+def load_features(features_path, responses_path):
+    # Load the features
+    with open(features_path, 'r') as f:
+        features = json.load(f)
+    processed_ids = set()
 
-print("Data saved in functions.json")
+    # Load the processed responses
+    try:
+        with open(responses_path, 'r') as f:
+            responses = json.load(f)
+        # Extract the IDs of processed features
+        processed_ids = {response["id"] for response in responses}
+    except FileNotFoundError:
+        # If the responses file doesn't exist, no IDs have been processed
+        processed_ids = set()
 
+    # Filter out features that have already been processed
+    new_features = [feature for feature in features if feature["id"] not in processed_ids]
+
+    return new_features
+
+def write_outputs_from_queue(output_queue, functions_path):
+    with open(functions_path, 'a') as f:
+        while True:
+            output = output_queue.get()  # This will block until an item is available
+            if output == "DONE":
+                break  # Break the loop if a "DONE" signal is received
+            f.write(json.dumps(output) + "\n")
 
 def main():
-    world_size = 2
-    mp.spawn(run_inference, args=(world_size,), nprocs=world_size, join=True)
+    set_start_method("spawn") # Recommended for PyTorch multiprocessing
+    world_size = torch.cuda.device_count()
+    unprocessed_features = load_features(features_file, functions_file)
+    output_queue = Queue()
+    writer_process = Process(target=write_outputs_from_queue, args=(output_queue, functions_file))
+    writer_process.start()
+    features_with_ids = [{"id": feature["id"], "response": feature["response"]} for feature in unprocessed_features]
+    # Ensure features list is properly divided among processes or handled per your logic
+    # This example assumes a simplistic division, which may need adjustment
+    mp.spawn(expand_qa, args=(features_with_ids, output_queue, world_size), nprocs=world_size, join=True)
+    
+    # Signal the writer process that processing is done
+    output_queue.put("DONE")
+    writer_process.join()
 
 
 if __name__ == "__main__":
